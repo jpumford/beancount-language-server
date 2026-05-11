@@ -23,6 +23,9 @@ use tree_sitter_beancount::tree_sitter;
 /// and cursor position using left-context-aware traversal strategy.
 #[derive(Debug, Clone, PartialEq)]
 enum CompletionContext {
+    /// Completion was triggered in a context where the server should stay quiet.
+    NoCompletions,
+
     /// At document root - suggest dates and directive keywords
     DocumentRoot,
 
@@ -141,6 +144,9 @@ fn determine_completion_context(
         Some('"') => {
             // Quote triggers string completion - analyze context
             return analyze_string_context(content, cursor);
+        }
+        Some(' ') => {
+            return analyze_space_context(content, cursor);
         }
         _ => {}
     }
@@ -509,6 +515,12 @@ fn analyze_string_context(content: &ropey::Rope, cursor: Point) -> CompletionCon
     let before_cursor = safe_substring_to_byte(&line, cursor.column);
     let quote_count = before_cursor.matches('"').count();
 
+    // If the just-typed quote closes a string, do not offer the next field yet.
+    // The space after this quote is the explicit signal for second-field completions.
+    if quote_count > 0 && quote_count % 2 == 0 {
+        return CompletionContext::NoCompletions;
+    }
+
     // Check if we have a complete payee (2+ quotes before, suggesting this is narration)
     // Quote count: 1 = inside first string (payee)
     //              2 = after first string, before second
@@ -524,6 +536,43 @@ fn analyze_string_context(content: &ropey::Rope, cursor: Point) -> CompletionCon
         has_opening_quote: true, // Quote was just typed
         has_closing_quote: has_closing,
     }
+}
+
+/// Analyze completion when triggered by a space character.
+///
+/// This is intentionally narrow: after the first completed quoted field in a
+/// transaction header, the user may be starting the optional second quoted field.
+fn analyze_space_context(content: &ropey::Rope, cursor: Point) -> CompletionContext {
+    let line = content.line(cursor.row).to_string();
+    let before_cursor = safe_substring_to_byte(&line, cursor.column);
+    let trimmed_before_cursor = before_cursor.trim_end();
+
+    if !looks_like_transaction_header(trimmed_before_cursor) {
+        return CompletionContext::NoCompletions;
+    }
+
+    if trimmed_before_cursor.ends_with('"') && trimmed_before_cursor.matches('"').count() == 2 {
+        CompletionContext::AfterPayee
+    } else {
+        CompletionContext::NoCompletions
+    }
+}
+
+fn looks_like_transaction_header(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let Some(date) = words.next() else {
+        return false;
+    };
+    let Some(flag_or_txn) = words.next() else {
+        return false;
+    };
+
+    date.len() == 10
+        && date.chars().enumerate().all(|(idx, ch)| match idx {
+            4 | 7 => ch == '-',
+            _ => ch.is_ascii_digit(),
+        })
+        && matches!(flag_or_txn, "*" | "!" | "txn")
 }
 
 /// Safely get a substring from start to a byte offset, ensuring we don't split UTF-8 characters.
@@ -634,6 +683,8 @@ fn generate_completions(
     position: Position,
 ) -> Result<Option<Vec<CompletionItem>>> {
     match context {
+        CompletionContext::NoCompletions => Ok(None),
+
         CompletionContext::DocumentRoot => {
             let mut items = complete_date(content, position)?;
             items.extend(complete_directive_keywords()?);
@@ -2117,6 +2168,72 @@ A"#;
             }
             _ => panic!("Expected InsideString (payee) context, got {:?}", context),
         }
+    }
+
+    #[test]
+    fn test_completion_is_quiet_after_closing_quote() {
+        use ropey::Rope;
+        use tree_sitter::Parser;
+
+        let text = r#"2026-01-06 * "Groceries""#;
+
+        let rope = Rope::from_str(text);
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_beancount::language())
+            .unwrap();
+        let tree = parser.parse(text, None).unwrap();
+
+        // Cursor right after the closing quote of the first quoted field.
+        let cursor = Point { row: 0, column: 25 };
+
+        let context = determine_completion_context(&tree, &rope, cursor, Some('"'));
+
+        assert_eq!(context, CompletionContext::NoCompletions);
+    }
+
+    #[test]
+    fn test_space_after_first_quoted_field_completes_narration() {
+        use ropey::Rope;
+        use tree_sitter::Parser;
+
+        let text = r#"2026-01-06 * "Kroger" "#;
+
+        let rope = Rope::from_str(text);
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_beancount::language())
+            .unwrap();
+        let tree = parser.parse(text, None).unwrap();
+
+        // Cursor right after the space following the first quoted field.
+        let cursor = Point { row: 0, column: 23 };
+
+        let context = determine_completion_context(&tree, &rope, cursor, Some(' '));
+
+        assert_eq!(context, CompletionContext::AfterPayee);
+    }
+
+    #[test]
+    fn test_space_completion_is_quiet_outside_second_quoted_field() {
+        use ropey::Rope;
+        use tree_sitter::Parser;
+
+        let text = r#"2026-01-06 * "#;
+
+        let rope = Rope::from_str(text);
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_beancount::language())
+            .unwrap();
+        let tree = parser.parse(text, None).unwrap();
+
+        // Space after the flag should not show payee completions.
+        let cursor = Point { row: 0, column: 13 };
+
+        let context = determine_completion_context(&tree, &rope, cursor, Some(' '));
+
+        assert_eq!(context, CompletionContext::NoCompletions);
     }
 
     #[test]

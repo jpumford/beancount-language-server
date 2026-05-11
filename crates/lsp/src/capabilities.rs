@@ -31,6 +31,7 @@ pub(crate) fn server_capabilities() -> ServerCapabilities {
             trigger_characters: Some(vec![
                 "2".into(),
                 "\"".into(),
+                " ".into(),
                 "#".into(),
                 "^".into(),
                 ":".into(),
@@ -148,6 +149,10 @@ mod tests {
             "Should trigger on '\"' (payees/narration)"
         );
         assert!(
+            triggers.contains(&" ".to_string()),
+            "Should trigger on space (second quoted field)"
+        );
+        assert!(
             triggers.contains(&"#".to_string()),
             "Should trigger on '#' (tags)"
         );
@@ -161,8 +166,8 @@ mod tests {
         );
         assert_eq!(
             triggers.len(),
-            5,
-            "Should have exactly 5 trigger characters"
+            6,
+            "Should have exactly 6 trigger characters"
         );
     }
 
