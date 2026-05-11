@@ -41,6 +41,7 @@ const QUERY_STR: &str = r#"
 ( balance
     (account) @prefix
     (amount_tolerance
+        .
         ([
             (number)
             (unary_number_expr)
@@ -405,19 +406,7 @@ fn generate_template_edits(
 
     for line in formateable_lines {
         // Create formatted line using bean-format's template logic with custom number-currency spacing
-        // Extract currency part from rest and apply custom spacing
-        let rest_content = line.rest.trim_start();
-        let formatted_rest = if let Some(currency_start) = rest_content.find(char::is_alphabetic) {
-            // Custom spacing between number and currency
-            format!(
-                "{}{}",
-                " ".repeat(number_currency_spacing),
-                &rest_content[currency_start..]
-            )
-        } else {
-            // No currency found, use rest as-is
-            format!(" {rest_content}")
-        };
+        let formatted_rest = format_rest_after_number(&line.rest, number_currency_spacing);
 
         // Apply custom indentation if specified, but only for postings, not top-level directives
         let (indent_str, account_name) = if let Some(target_indent) = indent_width {
@@ -485,6 +474,20 @@ fn generate_template_edits(
     }
 
     text_edits
+}
+
+fn format_rest_after_number(rest: &str, number_currency_spacing: usize) -> String {
+    let rest_content = rest.trim_start();
+
+    if rest_content.is_empty() {
+        return String::new();
+    }
+
+    if rest_content.starts_with(char::is_alphabetic) {
+        format!("{}{}", " ".repeat(number_currency_spacing), rest_content)
+    } else {
+        format!(" {rest_content}")
+    }
 }
 
 /// Creates a text edit to replace an entire line with new content
@@ -873,6 +876,31 @@ mod tests {
                 assert_eq!(end1, end2, "Balance amounts should be right-aligned");
             }
         }
+    }
+
+    #[test]
+    fn test_formatting_balance_directive_preserves_tolerance() {
+        let content = "2026-03-01 balance Assets:Brokerage:Taxable              -0.11 ~ 0.50 USD\n";
+
+        let state = TestState::new(content).unwrap();
+        let edits = state.format().unwrap().unwrap();
+        let formatted = apply_edits(content, &edits);
+
+        assert!(
+            formatted.contains("-0.11 ~ 0.50 USD"),
+            "Balance tolerance should be preserved, got:\n{formatted}"
+        );
+        assert!(
+            !formatted.contains("-0.11 USD"),
+            "Main amount should not be rewritten as an amount without tolerance, got:\n{formatted}"
+        );
+
+        let state2 = TestState::new(&formatted).unwrap();
+        let edits2 = state2.format().unwrap().unwrap();
+        assert!(
+            edits2.is_empty(),
+            "Formatting a balance tolerance should be idempotent, got edits: {edits2:?}"
+        );
     }
 
     #[test]
