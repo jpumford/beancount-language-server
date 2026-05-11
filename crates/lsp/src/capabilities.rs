@@ -1,4 +1,5 @@
 use crate::providers::semantic_tokens;
+use lsp_types::DocumentOnTypeFormattingOptions;
 use lsp_types::FoldingRangeProviderCapability;
 use lsp_types::InlayHintOptions;
 use lsp_types::InlayHintServerCapabilities;
@@ -39,6 +40,10 @@ pub(crate) fn server_capabilities() -> ServerCapabilities {
             ..Default::default()
         }),
         document_formatting_provider: Some(OneOf::Left(true)),
+        document_on_type_formatting_provider: Some(DocumentOnTypeFormattingOptions {
+            first_trigger_character: "\n".into(),
+            more_trigger_character: None,
+        }),
         definition_provider: Some(OneOf::Left(true)),
         hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
         references_provider: Some(OneOf::Left(true)),
@@ -295,6 +300,10 @@ mod tests {
             caps.document_formatting_provider.is_some(),
             "formatting is implemented"
         );
+        assert!(
+            caps.document_on_type_formatting_provider.is_some(),
+            "on-type formatting is implemented"
+        );
         assert!(caps.hover_provider.is_some(), "hover is implemented");
         assert!(
             caps.references_provider.is_some(),
@@ -415,6 +424,15 @@ mod tests {
                 lsp_types::DocumentFormattingParams,
             ) -> anyhow::Result<Option<Vec<lsp_types::TextEdit>>> =
                 handlers::text_document::formatting;
+        }
+
+        // On-type formatting capability -> handlers::text_document::on_type_formatting
+        if caps.document_on_type_formatting_provider.is_some() {
+            let _handler: fn(
+                LspServerStateSnapshot,
+                lsp_types::DocumentOnTypeFormattingParams,
+            ) -> anyhow::Result<Option<Vec<lsp_types::TextEdit>>> =
+                handlers::text_document::on_type_formatting;
         }
 
         // References capability -> handlers::text_document::handle_references

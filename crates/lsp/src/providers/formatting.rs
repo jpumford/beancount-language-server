@@ -177,6 +177,145 @@ pub(crate) fn formatting(
     Ok(Some(final_text_edits))
 }
 
+/// Main provider function for LSP `textDocument/onTypeFormatting`.
+///
+/// This handles indentation while typing transaction postings:
+/// - newline after a transaction header starts an indented posting line
+/// - newline after a posting keeps the next posting line indented
+/// - newline from an empty indented posting line outdents back to top level
+pub(crate) fn on_type_formatting(
+    snapshot: LspServerStateSnapshot,
+    params: lsp_types::DocumentOnTypeFormattingParams,
+) -> Result<Option<Vec<lsp_types::TextEdit>>> {
+    if params.ch != "\n" {
+        return Ok(None);
+    }
+
+    let (_, doc) =
+        snapshot.tree_and_document_for_uri(&params.text_document_position.text_document.uri)?;
+    let line_idx = params.text_document_position.position.line as usize;
+
+    if line_idx == 0 || line_idx >= doc.content.len_lines() {
+        return Ok(None);
+    }
+
+    let indent_width = snapshot
+        .config
+        .formatting
+        .indent_width
+        .unwrap_or(params.options.tab_size as usize);
+    let indent = " ".repeat(indent_width);
+
+    let previous_line_idx = line_idx - 1;
+    let previous_line = doc.content.line(previous_line_idx).to_string();
+    let current_line = doc.content.line(line_idx).to_string();
+    let previous_trimmed = previous_line.trim();
+
+    if previous_trimmed.is_empty()
+        && leading_whitespace_len(&previous_line) > 0
+        && is_in_transaction_postings(&doc.content, previous_line_idx)
+    {
+        let mut edits = Vec::new();
+        if let Some(edit) = replace_leading_whitespace(previous_line_idx, &previous_line, "") {
+            edits.push(edit);
+        }
+        if let Some(edit) = replace_leading_whitespace(line_idx, &current_line, "") {
+            edits.push(edit);
+        }
+        return Ok((!edits.is_empty()).then_some(edits));
+    }
+
+    if (is_transaction_header(previous_trimmed) || is_posting_line(&previous_line))
+        && let Some(edit) = replace_leading_whitespace(line_idx, &current_line, &indent)
+    {
+        return Ok(Some(vec![edit]));
+    }
+
+    Ok(None)
+}
+
+fn replace_leading_whitespace(
+    line_idx: usize,
+    line: &str,
+    replacement: &str,
+) -> Option<lsp_types::TextEdit> {
+    let existing_indent_len = leading_whitespace_len(line);
+    let line_without_newline = line.trim_end_matches(['\r', '\n']);
+
+    if !line_without_newline.trim().is_empty()
+        || &line_without_newline[..existing_indent_len] == replacement
+    {
+        return None;
+    }
+
+    Some(lsp_types::TextEdit {
+        range: lsp_types::Range {
+            start: lsp_types::Position {
+                line: line_idx as u32,
+                character: 0,
+            },
+            end: lsp_types::Position {
+                line: line_idx as u32,
+                character: existing_indent_len as u32,
+            },
+        },
+        new_text: replacement.to_string(),
+    })
+}
+
+fn leading_whitespace_len(line: &str) -> usize {
+    line.chars()
+        .take_while(|ch| *ch == ' ' || *ch == '\t')
+        .count()
+}
+
+fn is_in_transaction_postings(content: &ropey::Rope, blank_line_idx: usize) -> bool {
+    if blank_line_idx == 0 {
+        return false;
+    }
+
+    let mut saw_posting = false;
+    for row in (0..blank_line_idx).rev() {
+        let line = content.line(row).to_string();
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            break;
+        }
+
+        if is_posting_line(&line) {
+            saw_posting = true;
+            continue;
+        }
+
+        return saw_posting && is_transaction_header(trimmed);
+    }
+
+    false
+}
+
+fn is_transaction_header(trimmed_line: &str) -> bool {
+    let mut words = trimmed_line.split_whitespace();
+    let Some(date) = words.next() else {
+        return false;
+    };
+    let Some(flag_or_txn) = words.next() else {
+        return false;
+    };
+
+    date.len() == 10
+        && date.chars().enumerate().all(|(idx, ch)| match idx {
+            4 | 7 => ch == '-',
+            _ => ch.is_ascii_digit(),
+        })
+        && matches!(flag_or_txn, "*" | "!" | "txn")
+}
+
+fn is_posting_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    line.starts_with(char::is_whitespace) && trimmed.contains(':')
+}
+
 /// Extracts formateable lines from the document using tree-sitter
 /// This mimics bean-format's regex-based line extraction
 fn extract_formateable_lines(
@@ -747,6 +886,45 @@ mod tests {
 
             formatting(snapshot, params)
         }
+
+        fn on_type_format(
+            &self,
+            line: u32,
+            character: u32,
+            ch: &str,
+        ) -> anyhow::Result<Option<Vec<lsp_types::TextEdit>>> {
+            let path = std::env::current_dir()?.join("test.beancount");
+            let url = url::Url::from_file_path(&path)
+                .map_err(|_| anyhow::anyhow!("Failed to convert path to URL: {:?}", path))?;
+            let uri = lsp_types::Uri::from_str(url.as_str())
+                .map_err(|e| anyhow::anyhow!("Failed to create URI: {:?}", e))?;
+
+            let params = lsp_types::DocumentOnTypeFormattingParams {
+                text_document_position: lsp_types::TextDocumentPositionParams {
+                    text_document: lsp_types::TextDocumentIdentifier { uri },
+                    position: lsp_types::Position { line, character },
+                },
+                ch: ch.to_string(),
+                options: lsp_types::FormattingOptions {
+                    tab_size: 2,
+                    insert_spaces: true,
+                    properties: std::collections::HashMap::new(),
+                    trim_trailing_whitespace: Some(false),
+                    insert_final_newline: Some(false),
+                    trim_final_newlines: Some(false),
+                },
+            };
+
+            let snapshot = LspServerStateSnapshot {
+                beancount_data: self.snapshot.beancount_data.clone(),
+                config: self.snapshot.config.clone(),
+                forest: self.snapshot.forest.clone(),
+                open_docs: self.snapshot.open_docs.clone(),
+                checker: self.snapshot.checker.clone(),
+            };
+
+            on_type_formatting(snapshot, params)
+        }
     }
 
     fn apply_edits(content: &str, edits: &[lsp_types::TextEdit]) -> String {
@@ -785,6 +963,45 @@ mod tests {
         }
 
         result.to_string()
+    }
+
+    #[test]
+    fn test_on_type_newline_after_transaction_header_indents_posting() {
+        let content = "2023-01-01 * \"Test transaction\"\n";
+        let state = TestState::new(content).unwrap();
+        let edits = state.on_type_format(1, 0, "\n").unwrap().unwrap();
+
+        let formatted = apply_edits(content, &edits);
+
+        assert_eq!(formatted, "2023-01-01 * \"Test transaction\"\n  ");
+    }
+
+    #[test]
+    fn test_on_type_newline_after_posting_keeps_indent() {
+        let content = "2023-01-01 * \"Test transaction\"\n  Assets:Cash\n";
+        let state = TestState::new(content).unwrap();
+        let edits = state.on_type_format(2, 0, "\n").unwrap().unwrap();
+
+        let formatted = apply_edits(content, &edits);
+
+        assert_eq!(
+            formatted,
+            "2023-01-01 * \"Test transaction\"\n  Assets:Cash\n  "
+        );
+    }
+
+    #[test]
+    fn test_on_type_second_newline_after_postings_outdents() {
+        let content = "2023-01-01 * \"Test transaction\"\n  Assets:Cash\n  \n  ";
+        let state = TestState::new(content).unwrap();
+        let edits = state.on_type_format(3, 2, "\n").unwrap().unwrap();
+
+        let formatted = apply_edits(content, &edits);
+
+        assert_eq!(
+            formatted,
+            "2023-01-01 * \"Test transaction\"\n  Assets:Cash\n\n"
+        );
     }
 
     #[test]

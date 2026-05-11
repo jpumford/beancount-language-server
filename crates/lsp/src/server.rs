@@ -506,6 +506,8 @@ impl LspServerState {
             .expect("Failed to register Completion handler")
             .on::<lsp_types::request::Formatting>(handlers::text_document::formatting)
             .expect("Failed to register Formatting handler")
+            .on::<lsp_types::request::OnTypeFormatting>(handlers::text_document::on_type_formatting)
+            .expect("Failed to register OnTypeFormatting handler")
             .on_with::<lsp_types::request::Rename>(
                 |r, params| {
                     r.ensure_beancount_data_for_position(&params.text_document_position);

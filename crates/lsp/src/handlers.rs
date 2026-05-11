@@ -167,6 +167,35 @@ pub mod text_document {
             }
         }
     }
+
+    pub(crate) fn on_type_formatting(
+        snapshot: LspServerStateSnapshot,
+        params: lsp_types::DocumentOnTypeFormattingParams,
+    ) -> Result<Option<Vec<lsp_types::TextEdit>>> {
+        tracing::trace!(
+            "On-type formatting requested for: {} at {}:{} after '{}'",
+            params.text_document_position.text_document.uri.as_str(),
+            params.text_document_position.position.line,
+            params.text_document_position.position.character,
+            params.ch
+        );
+
+        match formatting::on_type_formatting(snapshot, params) {
+            Ok(Some(edits)) => {
+                tracing::trace!("On-type formatting returned {} text edits", edits.len());
+                Ok(Some(edits))
+            }
+            Ok(None) => {
+                tracing::debug!("No on-type formatting changes needed");
+                Ok(None)
+            }
+            Err(e) => {
+                tracing::error!("On-type formatting failed: {}", e);
+                Err(e)
+            }
+        }
+    }
+
     pub(crate) fn hover(
         snapshot: LspServerStateSnapshot,
         params: lsp_types::HoverParams,

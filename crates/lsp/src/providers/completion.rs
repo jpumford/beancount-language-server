@@ -701,9 +701,9 @@ fn generate_completions(
             data, "", content, position, false,
         )?)),
 
-        CompletionContext::PostingAccount { prefix } => {
-            Ok(Some(complete_account(data, prefix, content, position)?))
-        }
+        CompletionContext::PostingAccount { prefix } => Ok(Some(complete_posting_account(
+            data, prefix, content, position,
+        )?)),
 
         CompletionContext::PostingAmount => Ok(Some(complete_amount()?)),
 
@@ -879,6 +879,51 @@ fn complete_account(
             )
         })
         .collect())
+}
+
+/// Complete account names in transaction postings.
+///
+/// Include the posting indent in the replacement text. Some clients apply
+/// account completions in a way that can drop leading whitespace when accepting
+/// at the start of a split line, so the edit owns the full posting prefix.
+fn complete_posting_account(
+    data: &HashMap<PathBuf, Arc<BeancountData>>,
+    prefix: &str,
+    content: &ropey::Rope,
+    position: Position,
+) -> Result<Vec<CompletionItem>> {
+    let line = content.line(position.line as usize).to_string();
+    let (_, replace_range) = calculate_word_ranges(&line, position);
+    let leading_whitespace = leading_whitespace(&line);
+    let posting_indent = if leading_whitespace.is_empty() {
+        "  ".to_string()
+    } else {
+        leading_whitespace
+    };
+    let posting_replace_range = Range {
+        start: Position {
+            line: position.line,
+            character: 0,
+        },
+        end: replace_range.end,
+    };
+
+    let mut items = complete_account(data, prefix, content, position)?;
+
+    for item in &mut items {
+        if let Some(lsp_types::CompletionTextEdit::Edit(edit)) = &mut item.text_edit {
+            edit.range = posting_replace_range;
+            edit.new_text = format!("{posting_indent}{}", edit.new_text);
+        }
+    }
+
+    Ok(items)
+}
+
+fn leading_whitespace(line: &str) -> String {
+    line.chars()
+        .take_while(|ch| *ch == ' ' || *ch == '\t')
+        .collect()
 }
 
 /// Complete sub-accounts when colon is typed (e.g., "Assets:" shows "Checking", "Savings")
@@ -2022,6 +2067,117 @@ A"#;
                 // Expected
             }
             _ => panic!("Expected DocumentRoot context, got {:?}", context),
+        }
+    }
+
+    #[test]
+    fn test_posting_account_completion_adds_missing_indent() {
+        use ropey::Rope;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let test_data = r#"
+2026-01-01 open Assets:Checking USD
+"#;
+
+        let mut data_map = HashMap::new();
+        let bean_data = create_test_beancount_data(test_data);
+        data_map.insert(PathBuf::from("test.bean"), Arc::new(bean_data));
+
+        let content = Rope::from_str("Assets");
+        let position = Position {
+            line: 0,
+            character: 6,
+        };
+
+        let items = complete_posting_account(&data_map, "Assets", &content, position).unwrap();
+        let item = items
+            .iter()
+            .find(|item| item.label == "Assets:Checking")
+            .expect("expected account completion");
+
+        match &item.text_edit {
+            Some(lsp_types::CompletionTextEdit::Edit(edit)) => {
+                assert_eq!(edit.range.start.character, 0);
+                assert_eq!(edit.range.end.character, 6);
+                assert_eq!(edit.new_text, "  Assets:Checking");
+            }
+            _ => panic!("Expected a TextEdit"),
+        }
+    }
+
+    #[test]
+    fn test_posting_account_completion_preserves_existing_indent() {
+        use ropey::Rope;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let test_data = r#"
+2026-01-01 open Assets:Checking USD
+"#;
+
+        let mut data_map = HashMap::new();
+        let bean_data = create_test_beancount_data(test_data);
+        data_map.insert(PathBuf::from("test.bean"), Arc::new(bean_data));
+
+        let content = Rope::from_str("  Assets");
+        let position = Position {
+            line: 0,
+            character: 8,
+        };
+
+        let items = complete_posting_account(&data_map, "Assets", &content, position).unwrap();
+        let item = items
+            .iter()
+            .find(|item| item.label == "Assets:Checking")
+            .expect("expected account completion");
+
+        match &item.text_edit {
+            Some(lsp_types::CompletionTextEdit::Edit(edit)) => {
+                assert_eq!(edit.range.start.character, 0);
+                assert_eq!(edit.range.end.character, 8);
+                assert_eq!(edit.new_text, "  Assets:Checking");
+            }
+            _ => panic!("Expected a TextEdit"),
+        }
+    }
+
+    #[test]
+    fn test_posting_account_completion_preserves_four_space_indent() {
+        use ropey::Rope;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let test_data = r#"
+2026-01-01 open Assets:Checking USD
+"#;
+
+        let mut data_map = HashMap::new();
+        let bean_data = create_test_beancount_data(test_data);
+        data_map.insert(PathBuf::from("test.bean"), Arc::new(bean_data));
+
+        let content = Rope::from_str("    Assets");
+        let position = Position {
+            line: 0,
+            character: 10,
+        };
+
+        let items = complete_posting_account(&data_map, "Assets", &content, position).unwrap();
+        let item = items
+            .iter()
+            .find(|item| item.label == "Assets:Checking")
+            .expect("expected account completion");
+
+        match &item.text_edit {
+            Some(lsp_types::CompletionTextEdit::Edit(edit)) => {
+                assert_eq!(edit.range.start.character, 0);
+                assert_eq!(edit.range.end.character, 10);
+                assert_eq!(edit.new_text, "    Assets:Checking");
+            }
+            _ => panic!("Expected a TextEdit"),
         }
     }
 
